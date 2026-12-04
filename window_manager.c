@@ -1,55 +1,183 @@
-#include <X11/Xlib.h>
-#include <stdio.h>
-#include <X11/cursorfont.h>
+#include "client.h"
+#include "demo_window.h"
+#include "drag.h"
 
-int main() {
-	const char *display_name = ":1";
-	Display* display = XOpenDisplay(display_name);
-	XSelectInput( // intercept requests from apps to X server
-		display,
-		DefaultRootWindow(display),
-		SubstructureRedirectMask | SubstructureNotifyMask);
-	XSync(display, 0); // flush request
-	
-	XEvent event;
-	
-	// Create root window
-	Window root_w = XCreateSimpleWindow(display, DefaultRootWindow(display), 50, 50, 500, 500, 1, WhitePixel(display,0), BlackPixel(display,0));
-	XMapWindow(display,root_w);
-	Cursor root_window_cursor = XCreateFontCursor(display, 1);
-	XDefineCursor(display, root_w, root_window_cursor);
-	
-	// Create window 1
-	// TODO: window creation conditional to an event (click on an icon)
-	Window w = XCreateSimpleWindow(display, root_w, 100, 100, 250, 250, 1, BlackPixel(display,0), WhitePixel(display,0));
-	XMapWindow(display,w);
-	XSelectInput(display,w,KeyPressMask); // what type of event the server reports to the client
-	
-	Cursor window1_cursor = XCreateFontCursor(display, 2);
-	XDefineCursor(display, w, window1_cursor);
-	
-	// Interesting: after creating a child of the root window, a cursor is shown when it is outside the root window
-	
-	Window root_return;
-	Window child_return;
-	int root_x, root_y, mask_return;
-	int win_x, win_y;
-	char buffer[100];
-	
-	for (;;) {
-		XNextEvent(display, &event);
-		XQueryPointer(display, w, &root_return, &child_return, &root_x, &root_y, &win_x, &win_y, &mask_return);
-                snprintf(buffer, sizeof(buffer), "Oi %d %d", win_x, win_y);
-                
-                int string_size = 3 + 1 + (win_x >= 10) + (win_x >= 100) + 1 + (win_y >= 10) + (win_y >= 100);
-		
-		// When a key is pressed,
-		// Clear area in which string is printed, then print new string
-		if (event.type == KeyPress) {
-			XClearArea(display,w,100,90,100,20,False);
-			XDrawString(display,w,DefaultGC(display,0),100,100,buffer,string_size);
-		}
-		buffer[0] = '\0';
+#include <X11/Xlib.h>
+#include <X11/cursorfont.h>
+#include <stdio.h>
+
+#define DEFAULT_DISPLAY ":1"
+
+Display *display;
+Window root;
+
+static int another_wm_running = 0;
+
+static int on_startup_error(Display *d, XErrorEvent *error) {
+	(void)d;
+	if (error->error_code == BadAccess)
+		another_wm_running = 1;
+	return 0;
+}
+
+// Xlib's default handler exits the program. Errors are expected here, as an application
+// can close its window at any time, including while we are handling it.
+static int on_error(Display *d, XErrorEvent *error) {
+	char message[100];
+	if (error->error_code != BadWindow) {
+		XGetErrorText(d, error->error_code, message, sizeof(message));
+		fprintf(stderr, "X error: %s (request %d)\n", message, error->request_code);
 	}
 	return 0;
+}
+
+static void on_configure_request(const XConfigureRequestEvent *event) {
+	Client *client = find_client(event->window);
+	if (client) {
+		move_resize_client(client,
+			event->value_mask & CWX ? event->x : client->x,
+			event->value_mask & CWY ? event->y : client->y,
+			event->value_mask & CWWidth ? event->width : client->width,
+			event->value_mask & CWHeight ? event->height : client->height);
+		return;
+	}
+
+	// Not on the screen yet: allow whatever was requested
+	XWindowChanges changes = {
+		.x = event->x,
+		.y = event->y,
+		.width = event->width,
+		.height = event->height,
+		.border_width = event->border_width,
+		.sibling = event->above,
+		.stack_mode = event->detail,
+	};
+	XConfigureWindow(display, event->window, event->value_mask, &changes);
+}
+
+static void on_button_press(const XButtonEvent *event) {
+	Client *client = find_client(event->window);
+	if (client) {
+		focus_client(client);
+		if (event->window == client->frame && event->button == Button1)
+			drag_start(client, event);
+	} else if (event->button == Button1) {
+		click_icon(event->window);
+	}
+	// Hand over the click to the application, if it was intercepted
+	XAllowEvents(display, ReplayPointer, event->time);
+}
+
+static void on_button_release(const XButtonEvent *event) {
+	if (event->button != Button1)
+		return;
+	drag_stop();
+
+	// Releasing the mouse outside the close button cancels the click
+	Client *client = find_client(event->window);
+	if (client && event->window == client->close_button &&
+		event->x >= 0 && event->x < TITLE_BAR_HEIGHT &&
+		event->y >= 0 && event->y < TITLE_BAR_HEIGHT)
+		close_client(client);
+}
+
+static void on_motion(XEvent *event) {
+	// Skip to the most recent position, so that the window doesn't lag behind the pointer
+	XEvent next;
+	while (XPending(display)) {
+		XPeekEvent(display, &next);
+		if (next.type != MotionNotify || next.xmotion.window != event->xmotion.window)
+			break;
+		XNextEvent(display, event);
+	}
+
+	Client *client = find_client(event->xmotion.window);
+	if (client)
+		drag_motion(client, &event->xmotion);
+}
+
+static void on_window_gone(Window window) {
+	Client *client = find_client(window);
+	if (client && client->window == window) {
+		drag_forget(client);
+		unmanage_client(client);
+	}
+}
+
+static void handle_event(XEvent *event) {
+	Client *client;
+
+	switch (event->type) {
+	case MapRequest:
+		XAddToSaveSet(display, event->xmaprequest.window); // keep it alive if we exit
+		manage_window(event->xmaprequest.window);
+		break;
+	case ConfigureRequest:
+		on_configure_request(&event->xconfigurerequest);
+		break;
+	case UnmapNotify:
+		// Putting a visible window in a frame also unmaps it, but that is reported to the root
+		if (event->xunmap.event != root)
+			on_window_gone(event->xunmap.window);
+		break;
+	case DestroyNotify:
+		on_window_gone(event->xdestroywindow.window);
+		break;
+	case ButtonPress:
+		on_button_press(&event->xbutton);
+		break;
+	case ButtonRelease:
+		on_button_release(&event->xbutton);
+		break;
+	case MotionNotify:
+		on_motion(event);
+		break;
+	case LeaveNotify:
+		client = find_client(event->xcrossing.window);
+		if (client)
+			drag_leave(client);
+		break;
+	case Expose:
+		client = find_client(event->xexpose.window);
+		if (client && event->xexpose.window == client->close_button)
+			draw_close_button(client);
+		else
+			handle_demo_event(event);
+		break;
+	case KeyPress:
+	case ClientMessage:
+		handle_demo_event(event);
+		break;
+	}
+}
+
+int main(int argc, char **argv) {
+	const char *display_name = argc > 1 ? argv[1] : DEFAULT_DISPLAY;
+	display = XOpenDisplay(display_name);
+	if (!display) {
+		fprintf(stderr, "Could not open display %s\n", display_name);
+		return 1;
+	}
+	root = DefaultRootWindow(display);
+
+	// Intercept requests from apps to X server. Only one program at a time can do this
+	XSetErrorHandler(on_startup_error);
+	XSelectInput(display, root, SubstructureRedirectMask | SubstructureNotifyMask);
+	XSync(display, False); // flush request
+	if (another_wm_running) {
+		fprintf(stderr, "Another window manager is already running on %s\n", display_name);
+		XCloseDisplay(display);
+		return 1;
+	}
+	XSetErrorHandler(on_error);
+
+	XDefineCursor(display, root, XCreateFontCursor(display, XC_left_ptr));
+	manage_existing_windows();
+	create_icons();
+
+	XEvent event;
+	for (;;) {
+		XNextEvent(display, &event);
+		handle_event(&event);
+	}
 }
