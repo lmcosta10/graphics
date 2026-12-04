@@ -1,10 +1,32 @@
-Currently studying X11
+# X11 window manager
 
 To compile, run:
 
 ```
-gcc window_manager.c -lX11
+gcc *.c -lX11
 ```
+
+To run it on display :1 (see Xephyr below), or on another one:
+
+```
+./a.out
+./a.out :2
+```
+
+<h2>Usage</h2>
+
+- Open: click on one of the icons at the bottom of the screen
+- Close: click on the X in the title bar
+- Focus: click on a window
+- Move: drag the title bar
+- Resize: drag the borders or corners
+
+<h2>Files</h2>
+
+- `window_manager.c`: startup and event handling
+- `client.c`: managed windows, their frames and focus
+- `drag.c`: moving and resizing with the mouse
+- `demo_window.c`: icons and the example windows they open, which print the pointer position when a key is pressed
 
 <h2>Xephyr</h2>
 
